@@ -19,6 +19,8 @@
 
 from typing import Dict
 
+SECRET_CONFIG_VARS = ('ETH_PRIVATE_KEY',)
+
 
 def is_constant(var: str) -> bool:
     return len(var) > 0 and var[0].isupper() and var[-1].isupper()
@@ -28,5 +30,5 @@ def config_string(config_vars: Dict) -> str:
     return '\n'.join(
         f'{k}: {v}'
         for k, v in config_vars.items()
-        if is_constant(k) and isinstance(v, (int, float, str, list))
+        if is_constant(k) and k not in SECRET_CONFIG_VARS and isinstance(v, (int, float, str, list))
     )

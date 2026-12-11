@@ -24,7 +24,9 @@ import sys
 from logging import Formatter, Handler, StreamHandler
 from logging.handlers import RotatingFileHandler
 from typing import List
-from urllib.parse import urlparse
+from urllib.parse import urlsplit
+
+from requests.models import PreparedRequest
 
 from .config import NODE_DATA_PATH, get_node_settings
 
@@ -37,23 +39,56 @@ LOG_FILE_SIZE_BYTES = LOG_FILE_SIZE_MB * 1000000
 
 LOG_BACKUP_COUNT = 3
 
-LOG_FORMAT = '%(asctime)s [%(levelname)s] [%(module)s:%(lineno)d] %(message)s'  # noqa
+LOG_FORMAT = '%(asctime)s [%(levelname)s] [%(module)s:%(lineno)d] %(message)s'
+
+# Where each URL part may match, so a plain-word path like /eth is hidden only in URLs
+_URL_END = r'(?![\w/-]|\.\w)'  # not inside a longer name: eth-mainnet, eth/, eth.py
+_URL_PART_BOUNDS = {
+    'IP': (r'(?<!\w)', r'(?!\w)'),  # also logged alone: HTTPSConnectionPool(host=...)
+    'CREDENTIALS': (r'(?<=//)', r'(?=@)'),
+    'PATH': (r'(?<=/)', _URL_END),
+    'QUERY': (r'(?<=\?)', _URL_END),
+    'FRAGMENT': (r'(?<=#)', _URL_END),
+}
 
 
-def compose_hiding_patterns():
-    st = get_node_settings()
-
-    sgx_url = str(st.sgx_url)
-    sgx_ip = urlparse(sgx_url).hostname
-
-    eth_url = str(st.endpoint)
-    eth_ip = urlparse(eth_url).hostname
-
+def _url_secrets(url: str) -> dict[str, str]:
+    """Return the parts of url that can hold a secret, by kind."""
+    parts = urlsplit(url)
     return {
-        rf'{sgx_ip}': '[SGX_IP]',
-        rf'{eth_ip}': '[ETH_IP]',
-        r'NEK\:\w+': '[SGX_KEY]',
+        'IP': parts.hostname or '',
+        'CREDENTIALS': parts.netloc.rpartition('@')[0],
+        'PATH': parts.path.lstrip('/'),  # keep trailing '/': _URL_END rejects '/' after it
+        'QUERY': parts.query,
+        'FRAGMENT': parts.fragment,
     }
+
+
+def _sent_url(url: str) -> str:
+    """Return url as requests sends it and prints it in errors (e.g. '|' as '%7C')."""
+    request = PreparedRequest()
+    try:
+        request.prepare_url(url, None)
+    except ValueError:  # requests cannot send it at all
+        return url
+    return request.url or url
+
+
+def compose_hiding_patterns() -> dict[str, str]:
+    st = get_node_settings()
+    placeholders: dict[tuple[str, str], str] = {}
+    for label, url in (('SGX', str(st.sgx_url)), ('ETH', str(st.endpoint))):
+        for spelling in (url, _sent_url(url)):
+            for kind, secret in _url_secrets(spelling).items():
+                if secret:
+                    placeholders[kind, secret] = f'[{label}_{kind}]'
+    # Longest first, so secrets are hidden whole
+    patterns: dict[str, str] = {}
+    for kind, secret in sorted(placeholders, key=lambda part: len(part[1]), reverse=True):
+        before, after = _URL_PART_BOUNDS[kind]
+        patterns[before + re.escape(secret) + after] = placeholders[kind, secret]
+    patterns[r'NEK\:\w+'] = '[SGX_KEY]'
+    return patterns
 
 
 class HidingFormatter(Formatter):
